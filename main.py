@@ -1,9 +1,9 @@
 # ───────────────────────────────────────────────────────────
 #  COGNYSIS API — Hugging Face Spaces Deployment
-#  Port: 7860 (HF standard)
+#  Downloads model from HF Hub if not present locally
 # ───────────────────────────────────────────────────────────
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Form
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Text
@@ -92,13 +92,32 @@ FEATURES_DIR = Path("data/features")
 for d in [RAW_DIR, PROCESSED_DIR, FEATURES_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
+# ─── DOWNLOAD MODEL FROM HF HUB IF NOT PRESENT ─────────────
+MODEL_PATH = "cognysis_model.pkl"
+MODEL_URL = os.environ.get(
+    "MODEL_URL",
+    "https://huggingface.co/davyanh/cognysis_model/resolve/main/cognysis_model.pkl"
+)
+
+if not os.path.exists(MODEL_PATH):
+    logger.info("Downloading model from HF Hub...")
+    try:
+        r = requests.get(MODEL_URL, timeout=120)
+        r.raise_for_status()
+        with open(MODEL_PATH, "wb") as f:
+            f.write(r.content)
+        logger.info(f"Model downloaded: {os.path.getsize(MODEL_PATH)} bytes")
+    except Exception as e:
+        logger.error(f"Model download failed: {e}")
+        raise RuntimeError(f"Could not download model: {e}")
+
 # ─── LOAD MODELS ─────────────────────────────────────────
 logger.info("Loading Whisper (faster-whisper)...")
 whisper_model = WhisperModel("base", device="cpu", compute_type="float32")
 logger.info("Whisper ready")
 
 logger.info("Loading risk model...")
-risk_model = joblib.load("cognysis_model.pkl")
+risk_model = joblib.load(MODEL_PATH)
 logger.info("M4 loaded")
 
 logger.info("Loading SHAP...")
@@ -188,15 +207,15 @@ def get_screening(screening_id: int, db: Session = Depends(get_db)):
 async def full_screen(file: UploadFile = File(...)):
     if not file.content_type.startswith("audio/"):
         raise HTTPException(status_code=400, detail="Upload an audio file.")
-
+    
     raw_path = RAW_DIR / file.filename
     with open(raw_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-
+    
     processed_path = clean_audio(raw_path)
     features = extract_all_features(processed_path)
     prediction = predict_and_explain(features)
-
+    
     return {"filename": file.filename, "features": features, "prediction": prediction, "status": "screened"}
 
 # ═══════════════════════════════════════════════════════════
@@ -205,7 +224,7 @@ async def full_screen(file: UploadFile = File(...)):
 @app.post("/twilio/incoming")
 def twilio_incoming():
     from twilio.twiml.voice_response import VoiceResponse
-
+    
     resp = VoiceResponse()
     resp.say(
         "Hello, this is Cognysis, your cognitive health screening assistant. "
@@ -230,7 +249,7 @@ async def twilio_recording(
     db: Session = Depends(get_db)
 ):
     logger.info(f"Recording from {From}: {RecordingUrl}")
-
+    
     try:
         auth = (TWILIO_SID, TWILIO_TOKEN) if TWILIO_SID else None
         r = requests.get(RecordingUrl + ".wav", auth=auth, timeout=30)
@@ -241,16 +260,16 @@ async def twilio_recording(
             "<Response><Say>We could not process your recording. Please try again.</Say></Response>",
             media_type="application/xml"
         )
-
+    
     filename = f"twilio_{CallSid}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.wav"
     raw_path = RAW_DIR / filename
     with open(raw_path, "wb") as f:
         f.write(r.content)
-
+    
     processed_path = clean_audio(raw_path)
     features = extract_all_features(processed_path)
     prediction = predict_and_explain(features)
-
+    
     patient_name = f"Phone ({From})"
     s = Screening(
         patient_id=0, patient_name=patient_name, filename=filename,
@@ -262,19 +281,19 @@ async def twilio_recording(
     )
     db.add(s)
     db.commit()
-
+    
     from twilio.twiml.voice_response import VoiceResponse
     resp = VoiceResponse()
     score = int(prediction["risk_score"] * 100)
     level = prediction["risk_level"]
-
+    
     if level == "high":
         resp.say(f"Your screening indicates a high risk score of {score} out of 100. Please contact your doctor for follow-up. Goodbye.", voice="alice")
     elif level == "moderate":
         resp.say(f"Your screening indicates a moderate risk score of {score} out of 100. We recommend scheduling a check-up. Goodbye.", voice="alice")
     else:
         resp.say(f"Your screening indicates a low risk score of {score} out of 100. Continue monitoring your health. Goodbye.", voice="alice")
-
+    
     return PlainTextResponse(str(resp), media_type="application/xml")
 
 @app.post("/twilio/status")
@@ -285,10 +304,10 @@ def twilio_status():
 def make_outbound_call(phone_number: str, patient_id: int = 0):
     if not TWILIO_SID:
         raise HTTPException(status_code=500, detail="Twilio not configured")
-
+    
     from twilio.rest import Client
     client = Client(TWILIO_SID, TWILIO_TOKEN)
-
+    
     try:
         call = client.calls.create(
             to=phone_number,
@@ -316,24 +335,24 @@ def extract_all_features(audio_path: Path):
 def extract_acoustic(audio_path):
     y, sr = librosa.load(audio_path, sr=16000)
     dur = librosa.get_duration(y=y, sr=sr)
-
+    
     mfccs = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13)
     mfccs_mean = np.mean(mfccs, axis=1).tolist()
-
+    
     f0 = librosa.yin(y, fmin=librosa.note_to_hz('C2'), fmax=librosa.note_to_hz('C7'), sr=sr)
     voiced = f0[f0 > 0]
     pitch_mean = float(np.mean(voiced)) if len(voiced) > 0 else 0.0
     pitch_std = float(np.std(voiced)) if len(voiced) > 0 else 0.0
-
+    
     frame_len = int(sr * 0.02)
     hop = int(sr * 0.01)
     rms = librosa.feature.rms(y=y, frame_length=frame_len, hop_length=hop)[0]
     thresh = np.mean(rms) * 0.1
     pause_ratio = float(np.sum(rms < thresh) / len(rms)) if len(rms) > 0 else 0.0
-
+    
     intervals = librosa.effects.split(y, top_db=20)
     short_count = sum(1 for iv in intervals if 0.05 < (iv[1]-iv[0])/sr < 0.35)
-
+    
     return {
         "mfccs_mean": mfccs_mean, "pitch_mean_hz": round(pitch_mean, 1),
         "pitch_std_hz": round(pitch_std, 1), "pause_ratio": round(pause_ratio, 3),
@@ -344,15 +363,15 @@ def extract_linguistic(audio_path):
     segments, info = whisper_model.transcribe(str(audio_path), language="en", beam_size=5)
     text = " ".join([segment.text for segment in segments]).strip()
     words = text.split()
-
+    
     y, sr = librosa.load(audio_path, sr=16000)
     dur = librosa.get_duration(y=y, sr=sr)
     rate = len(words) / (dur / 60.0) if dur > 0 else 0.0
-
+    
     lt = text.lower()
     fillers = ["um", "uh", "erm", "hmm", "ah"]
     fc = sum(lt.count(f) for f in fillers)
-
+    
     return {
         "transcript": text, "word_count": len(words),
         "speech_rate_wpm": round(rate, 1), "filler_count": fc,
@@ -369,12 +388,12 @@ def predict_and_explain(features: dict):
         features["acoustic"]["short_utterance_count"],
         features["acoustic"]["duration_seconds"],
     ]]
-
+    
     risk_score = float(risk_model.predict_proba(X)[0][1])
-
+    
     shap_vals = shap_explainer.shap_values(X)
     at_risk_shap = shap_vals[1][0] if isinstance(shap_vals, list) else shap_vals[0]
-
+    
     shap_breakdown = []
     for name, val in zip(FEATURE_NAMES, at_risk_shap):
         shap_breakdown.append({
@@ -383,7 +402,7 @@ def predict_and_explain(features: dict):
             "description": f"{name} {'increased' if val > 0 else 'decreased'} risk by {abs(float(val)):.4f}"
         })
     shap_breakdown.sort(key=lambda x: abs(x["impact"]), reverse=True)
-
+    
     explanation = generate_explanation(features, risk_score, shap_breakdown)
     return {"risk_score": round(risk_score, 3), "risk_level": score_to_level(risk_score),
             "shap_breakdown": shap_breakdown, "explanation": explanation}

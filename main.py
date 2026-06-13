@@ -1,11 +1,11 @@
 # ───────────────────────────────────────────────────────────
-#  COGNYSIS API — Production Deployment for Render.com
-#  M1–M8 Complete: Upload + Twilio + SQLite + CORS
+#  COGNYSIS API — Render-Ready Deployment
+#  FIXES: Python 3.11 + faster-whisper (no ffmpeg, no build issues)
 # ───────────────────────────────────────────────────────────
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
@@ -17,12 +17,14 @@ import noisereduce as nr
 import soundfile as sf
 import numpy as np
 import json
-import whisper
 import joblib
 import shap
 import requests
 import os
 import logging
+
+# faster-whisper: drop-in replacement, no ffmpeg needed, pre-built wheels
+from faster_whisper import WhisperModel
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -77,8 +79,6 @@ def get_db():
 
 # ─── FASTAPI ───────────────────────────────────────────────
 app = FastAPI(title="Cognysis API", version="1.0.0")
-
-# CORS: allow your Vercel frontend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[FRONTEND_URL] if FRONTEND_URL != "*" else ["*"],
@@ -94,8 +94,9 @@ for d in [RAW_DIR, PROCESSED_DIR, FEATURES_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
 # ─── LOAD MODELS ─────────────────────────────────────────
-logger.info("Loading Whisper...")
-whisper_model = whisper.load_model("base")
+logger.info("Loading Whisper (faster-whisper)...")
+# Use CPU, float32 (no GPU needed on Render free tier)
+whisper_model = WhisperModel("base", device="cpu", compute_type="float32")
 logger.info("Whisper ready")
 
 logger.info("Loading risk model...")
@@ -183,7 +184,7 @@ def get_screening(screening_id: int, db: Session = Depends(get_db)):
     }
 
 # ═══════════════════════════════════════════════════════════
-#  M1: FILE UPLOAD (Backup Path)
+#  M1: FILE UPLOAD
 # ═══════════════════════════════════════════════════════════
 @app.post("/screen")
 async def full_screen(file: UploadFile = File(...)):
@@ -205,7 +206,6 @@ async def full_screen(file: UploadFile = File(...)):
 # ═══════════════════════════════════════════════════════════
 @app.post("/twilio/incoming")
 def twilio_incoming():
-    """Twilio calls this when someone dials the number."""
     from twilio.twiml.voice_response import VoiceResponse
 
     resp = VoiceResponse()
@@ -231,7 +231,6 @@ async def twilio_recording(
     CallSid: str = Form(default=""),
     db: Session = Depends(get_db)
 ):
-    """Twilio sends the recording here after the caller finishes."""
     logger.info(f"Recording from {From}: {RecordingUrl}")
 
     try:
@@ -266,7 +265,6 @@ async def twilio_recording(
     db.add(s)
     db.commit()
 
-    # Respond to caller
     from twilio.twiml.voice_response import VoiceResponse
     resp = VoiceResponse()
     score = int(prediction["risk_score"] * 100)
@@ -287,7 +285,6 @@ def twilio_status():
 
 @app.get("/twilio/call")
 def make_outbound_call(phone_number: str, patient_id: int = 0):
-    """Clinician clicks 'Call Patient' — Twilio dials them."""
     if not TWILIO_SID:
         raise HTTPException(status_code=500, detail="Twilio not configured")
 
@@ -346,9 +343,9 @@ def extract_acoustic(audio_path):
     }
 
 def extract_linguistic(audio_path):
-    arr, sr = librosa.load(str(audio_path), sr=16000)
-    result = whisper_model.transcribe(arr, language="en")
-    text = result["text"].strip()
+    # faster-whisper API: transcribe returns (segments, info)
+    segments, info = whisper_model.transcribe(str(audio_path), language="en", beam_size=5)
+    text = " ".join([segment.text for segment in segments]).strip()
     words = text.split()
 
     y, sr = librosa.load(audio_path, sr=16000)
@@ -360,10 +357,10 @@ def extract_linguistic(audio_path):
     fc = sum(lt.count(f) for f in fillers)
 
     return {
-        "transcript": text, "word_count": len(words),
+        "transcript": text, "word_count": len(words,
         "speech_rate_wpm": round(rate, 1), "filler_count": fc,
         "filler_rate": round(fc / len(words), 3) if words else 0.0,
-        "whisper_confidence": round(result.get("avg_logprob", 0), 3),
+        "whisper_confidence": round(info.language_probability, 3),
         "note": "Whisper may strip verbal fillers. Use acoustic.short_utterance_count as proxy."
     }
 

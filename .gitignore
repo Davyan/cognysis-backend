@@ -6,3 +6,4 @@ venv/
 data/raw/*
 data/processed/*
 data/features/*
+cognysis.db

@@ -1,16 +1,32 @@
-# Cognysis Backend (Fixed for Render)
+# Cognysis Backend (Docker)
 
-## What Changed (Fixes Build Error)
+## Why Docker?
 
-| Problem | Fix |
-|---------|-----|
-| Python 3.14 incompatible | `render.yaml` forces Python 3.11 |
-| `openai-whisper` build fails | Switched to `faster-whisper` (pre-built wheels, no ffmpeg) |
-| `pkg_resources` missing | Added `setuptools>=70.0.0` and `wheel` first in requirements |
+Render's Python runtime does not include `ffmpeg` or `libsndfile` system libraries. The Dockerfile installs them via `apt-get`, ensuring all audio packages build correctly.
 
-## Deploy Steps
+## Files
+
+| File | Purpose |
+|------|---------|
+| `Dockerfile` | Builds the container with ffmpeg + Python 3.11 |
+| `requirements.txt` | Python packages (setuptools first) |
+| `render.yaml` | Tells Render to use Docker runtime |
+| `main.py` | The API (faster-whisper, no ffmpeg binary needed at runtime) |
+
+## Deploy to Render
 
 1. Copy `cognysis_model.pkl` into this folder
 2. Push to GitHub
-3. Deploy to Render.com
-4. Set env vars: `BASE_URL`, `FRONTEND_URL`
+3. On Render: **New +** → **Web Service** → **Docker** runtime
+4. Select your repo
+5. Deploy
+
+## Environment Variables
+
+| Key | Value |
+|-----|-------|
+| `BASE_URL` | `https://cognysis-api.onrender.com` |
+| `FRONTEND_URL` | `https://cognysis-dashboard.vercel.app` |
+| `TWILIO_SID` | (optional) |
+| `TWILIO_TOKEN` | (optional) |
+| `TWILIO_PHONE` | (optional) |
